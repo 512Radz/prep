@@ -46,7 +46,7 @@ Watch for these; each is a good "walk me through this line" prompt.
    attempt may have gone through. Any timeout in the loop makes the outcome ambiguous.
 3. **Generating a fresh `uuid4()` Idempotency-Key inside the retry loop.** Defeats the purpose.
 4. **Floats**: `amount * 0.015` and `round()` (banker's rounding: `round(150.5) == 150`). Fee tests
-   catch 151.5 → 152.
+   catch 154.5 → 155.
 5. **Matching webhooks on `provider_payout_id`.** After an ambiguous timeout you never learned the id;
    the `reference` field is the only join key.
 6. **Returning 4xx/5xx for unknown or already-processed events**: the provider retries for 3 days.

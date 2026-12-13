@@ -15,7 +15,7 @@ class Part1_HappyPathAndValidation(unittest.TestCase):
         self.assertEqual(q(100), 25)          # minimum fee
         self.assertEqual(q(5_000), 75)        # 1.5%
         self.assertEqual(q(10_033), 150)      # 150.495 rounds to 150
-        self.assertEqual(q(10_100), 152)      # 151.5 rounds half up to 152
+        self.assertEqual(q(10_300), 155)      # 154.5 rounds half up to 155 (round() gives 154)
         self.assertEqual(q(250_000), 1_500)   # capped at $15
 
     def test_happy_path(self):
