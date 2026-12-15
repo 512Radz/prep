@@ -1,6 +1,6 @@
 # Mobile Check Deposit: my whiteboard design, written up and reviewed
 
-This write-up takes **my own whiteboard design** for mobile check deposit and turns it into a full Hello Interview–style answer. My choices stay as the backbone: the API, Check Deposit Service with OCR and fraud, Redis idempotency cache, S3, Postgres, CDC to Kafka, worker orchestration, payment processor, webhook through an internal gateway, and a reconciliation service. Where an interviewer would push back, the feedback is called out inline and collected in **section 8**.
+This write-up takes **my own whiteboard design** for mobile check deposit and turns it into a full Hello Interview–style answer. My choices stay as the backbone: the API, Check Deposit Service with OCR and fraud, Redis idempotency cache, S3, Postgres, CDC to Kafka, worker orchestration, payment processor, webhook through an internal gateway, and a reconciliation service. Where an interviewer would push back, the feedback is called out inline and collected in **section 8**. For the version to actually draw in a 60-minute round, see **The 50-minute version** right after section 0, followed by **Interviewer lens: Noel Rappin** (the topics to go deeper on).
 
 Companion to [mobile-check-deposit.md](mobile-check-deposit.md), the reference design (added in PR #4).
 
@@ -50,6 +50,219 @@ The skeleton is strong and recognisably senior: **direct-to-S3 upload**, a **cli
 4. **Model clearing correctly**: batched image cash letters (Check 21 / X9.37) through the partner bank, acks and return files, not a per-check payment call.
 5. **Handle late returns**: returns can arrive well after day 4; reverse a settled deposit, not just sweep pending ones.
 6. **Add the upload handshake**: `POST /v1/check/uploads` returns presigned URLs; the deposit references image keys, never raw S3 links.
+
+---
+
+## The 50-minute version (middle way)
+
+The full write-up below is the "everything an interviewer could ask" version. This is the one to **actually draw in the room**: your board, with only the fixes that change correctness, and with boxes merged or dropped where they add time but not points. It fits in **50 minutes**, leaving **10 minutes for the interviewer's deep dive**.
+
+### What changes from your board, and why
+
+| Your board | 50-minute version | Why |
+|---|---|---|
+| Redis idempotency cache | **Drop it.** Postgres `UNIQUE (user_id, idempotency_key)` | ~20 writes/s needs no cache; one store is simpler *and* durable. Mention Redis only if asked about latency. |
+| OCR + Fraud inside the request | **Move into the worker** as two steps | Submit returns `202` fast; no 200 ms OCR promise to defend. |
+| Worker orchestration + workers | **One Deposit Worker** consuming Kafka | Same idea, one box. Say "could be Temporal" in one sentence. |
+| No ledger | **Add one Ledger Service** box | FR4 ("receive the money") is otherwise undesigned. This is the one box you must add. |
+| Payment processor → external bank → DB | **Partner bank (clearing)**, labelled "daily batch" | Two words fix the real-time-payment mistake. Drop the external DB. |
+| Webhook → internal GW → DB and OCR/fraud | Webhook → internal GW → **Deposit Service** | One writer of deposit state. |
+| Recon on PENDING/FAILED after 4 days | **Daily recon: partner file vs ledger** | Same box, a better sentence. |
+| 4 statuses | **5 states**: RECEIVED, REJECTED, CREDITED, CLEARED, RETURNED | Small, covers returns. |
+
+**Left out on purpose** (have one sentence ready, don't draw): manual review queue, DLQ, stuck-deposit sweeper, consortium duplicate lookup, Reg CC hold rules, X9.37 file format.
+
+### The diagram to draw
+
+```mermaid
+flowchart LR
+  C[Client<br/>Idempotency-Key] -- 1 presigned PUT --> S3[(S3 images)]
+  C -- 2 POST /deposits --> GW[API GW<br/>auth, rate limit]
+  GW --> D[Deposit Service]
+  D -- INSERT RECEIVED<br/>unique user + key --> PG[(Postgres<br/>deposits)]
+  PG -- CDC --> K[[Kafka]]
+  K --> W[Deposit Worker<br/>OCR, duplicate MICR,<br/>fraud score]
+  W -- credit with hold --> L[Ledger Service<br/>double-entry]
+  W -- daily batch --> PB[Partner bank<br/>clearing]
+  PB -- acks, returns<br/>webhook --> IG[Internal GW]
+  IG --> D
+  D -- return: reverse --> L
+  R[Reconciliation<br/>daily: partner file vs ledger] --> L
+```
+
+11 boxes. Your original board had about 15.
+
+### Entities and API (keep them short)
+
+- **Deposit**: depositId, userId, accountId, idempotencyKey, frontKey, backKey, declaredAmountCents, ocrAmountCents, micrRouting/Account/CheckNo, status, createdAt
+- **LedgerEntry**: entryId, postingId, accountId, amountCents (+/-), reference (depositId), kind
+- **Account**: accountId, userId (balance is the sum of ledger entries)
+
+```http
+POST /v1/check/uploads                 -> presigned URLs for front + back
+POST /v1/check/deposits                -> 202 { depositId, status: RECEIVED }
+  Idempotency-Key: <uuid>
+  { uploadId, accountId, amountCents }
+GET  /v1/check/deposits/{depositId}    -> { status, amountCents, rejectReason }
+```
+
+### State machine
+
+```mermaid
+stateDiagram-v2
+  [*] --> RECEIVED
+  RECEIVED --> REJECTED: bad image, duplicate, fraud
+  RECEIVED --> CREDITED: checks pass, credit with hold
+  CREDITED --> CLEARED: settled, hold released
+  CREDITED --> RETURNED: bounced, credit reversed
+  CLEARED --> RETURNED: late return
+```
+
+### The clock (50 + 10)
+
+| Minutes | Do | Say out loud |
+|---|---|---|
+| 0–5 | Functional reqs (your 4 + "see status"), out of scope | "Provisional credit and history are out; returns are in." |
+| 5–8 | NFRs + one line of scale | "~25K deposits a day, ~20/s peak. Not a throughput problem; it's correctness and fraud." |
+| 8–12 | Entities | "Balance is derived from the ledger, never a column." |
+| 12–17 | API | "Client uploads straight to S3; submit returns 202 because the outcome comes later." |
+| 17–22 | HLD pass 1: upload | Presigned URLs, private encrypted bucket. |
+| 22–30 | HLD pass 2: submit | Idempotency key + unique constraint, insert RECEIVED, 202. |
+| 30–40 | HLD pass 3: money | CDC → Kafka → worker (OCR, duplicate, fraud) → ledger credit → partner bank batch → webhook → returns reverse. |
+| 40–45 | State machine + conditional updates | `UPDATE ... WHERE status = 'CREDITED'`; at-least-once is safe. |
+| 45–50 | Walk one failure end to end, then recap | "Client retries after a timeout: same key, same row, same response." |
+| **50–60** | **Deep dive** (interviewer picks) | Use the menu below. |
+
+### Deep-dive menu (2-minute answers, pick what they ask)
+
+1. **Duplicates** (most likely). Two kinds: retry duplicate (idempotency key, per user) and check duplicate (MICR fingerprint, all users, forever). Both are unique constraints in Postgres. Redis can front them for speed; it is never the guarantee. See 7.1.
+2. **Returns and the ledger.** Credit with a hold; return arrives days later via webhook; Deposit Service moves to RETURNED; Ledger posts a reversing entry, account can go negative. See 7.5.
+3. **Exactly-once with Kafka.** At-least-once delivery + idempotent consumers: postings unique on (depositId, kind), status changes conditional. Retries, then DLQ. See 7.3.
+4. **Reconciliation.** Daily partner settlement file vs ledger vs deposits; breaks to a finance queue; separate sweeper for stuck states. See 7.6.
+5. **Fraud.** Signals: OCR vs typed amount, new account, velocity, device; outcomes accept / longer hold / review / reject; returns feed the model.
+
+---
+## Interviewer lens: what Noel Rappin is likely to push on
+
+Noel Rappin is a Senior Staff Engineer at Chime. His public work is mostly about **payments in Rails apps** (the book *Take My Money* and podcasts on payment mistakes), **testing** (*Rails Test Prescriptions*, talks such as "High Cost Tests and High Value Tests" and "Test Doubles are Not To Be Mocked"), **long-lived object design in Rails**, and **coordinating big Ruby teams**. Those themes are a guide, not a script, but they point at five places to go deeper than the boxes. Each one below plugs into the 50-minute design above. Use them during the clock where marked, and in the 10-minute deep dive.
+
+> Sources: [Medium profile](https://noelrap.medium.com/about), [talks on RubyEvents](https://www.rubyevents.org/speakers/noel-rappin), [Frontside podcast on taking payments](https://frontside.com/podcast/047-taking-payments-on-the-web-with-noel-rappin), [Full Stack Radio: common payment handling mistakes](https://share.transistor.fm/s/7a185e9e).
+
+### L1. The database write and the external call are not atomic (highest priority)
+
+His recurring point about payments: the gateway call is the easy part; the **failure handling around it** is the hard part, because "update the DB" and "call the partner" cannot be one transaction. Your board has two of these seams: **worker → partner bank** and **webhook → our DB**. Walk both explicitly.
+
+**Seam 1: sending to the partner bank.**
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant W as Deposit Worker
+  participant PG as Postgres
+  participant PB as Partner bank
+  W->>PG: INSERT clearing_attempt (deposit_id, attempt_no, status=PENDING, request payload)
+  W->>PB: submit item, idempotency key = deposit_id
+  alt success
+    PB-->>W: 200 + partner_item_id
+    W->>PG: attempt SENT, store full response
+  else timeout or 5xx
+    W->>PG: attempt UNKNOWN, store error
+    W->>PB: GET item by deposit_id (status query)
+    Note over W,PB: never resubmit blindly. Ask first, then retry with the same key
+  else 4xx rejected
+    PB-->>W: 4xx + reason
+    W->>PG: attempt FAILED, store response, deposit stays CREDITED, alert ops
+  end
+```
+
+What to say:
+- **Write the intent before the call.** The `clearing_attempts` row exists before any network I/O, so a crash leaves evidence, not silence.
+- **"Unknown" is a real outcome.** A timeout does not mean failure. Query the partner by our key before retrying.
+- **Same idempotency key on every retry** (`deposit_id`), so the partner dedupes too.
+- **Keep failed attempts.** Never let a rollback erase them; they are what ops and recon need.
+
+**Seam 2: the webhook.** Store the raw event first (`partner_events`, unique on partner `event_id`), return `200`, then process from that table. A crash after storing replays safely; a duplicate delivery hits the unique key.
+
+### L2. Store everything about the transaction, minimise personal data
+
+His advice: save as little personal data as possible, and **as much transaction data as possible**, including the **full gateway response** and **every component of a calculated value as it was at the time**, so old decisions still make sense after the rules change. Apply it to the deposit:
+
+| Store at decision time | Why |
+|---|---|
+| `declared_amount_cents` and `ocr_amount_cents`, plus OCR confidence | Disputes: who said what, and how sure we were |
+| `fraud_score`, `fraud_model_version`, top reason codes | Explain an old reject after the model changes |
+| `hold_policy_version`, `available_on`, inputs used (account age, amount tier) | Explain why *this* user waited 2 days |
+| `limit_config_version` and the limits applied | Limits change; old rejects must still be explainable |
+| Raw partner request and response per attempt; raw webhook bodies | Recon and support read the truth, not our summary |
+| Images by key in S3, not copied into rows; MICR digits encrypted at rest | Keep PII in one locked place |
+
+Mistake to name and avoid: **hard-coding** limits, fees or hold days as constants. Put them in versioned config and stamp the version on each deposit.
+
+### L3. Encapsulate the partner; keep the workflow in plain objects
+
+The design point he tends to make for Rails apps: keep the third-party integration behind your own interface, and keep business workflow in **plain objects**, not in model callbacks. In a Chime-style Rails codebase the 50-minute design maps to:
+
+```ruby
+# Domain workflow: plain Ruby, easy to test, no network
+class CheckDeposits::Process
+  def initialize(deposit, ocr:, fraud:, ledger:, clearing:)
+    @deposit, @ocr, @fraud, @ledger, @clearing = deposit, ocr, fraud, ledger, clearing
+  end
+
+  def call
+    reading = @ocr.read(@deposit)
+    return reject(:unreadable) unless reading.ok?
+    return reject(:duplicate) if CheckDeposit.live_with_micr?(reading.fingerprint)
+    decision = @fraud.score(@deposit, reading)
+    return reject(decision.reason) if decision.reject?
+    @ledger.credit_with_hold(@deposit, available_on: decision.available_on)
+    @deposit.transition!(from: :received, to: :credited)
+  end
+end
+
+# Adapter: the only code that knows the partner's API
+class Clearing::PartnerBankGateway
+  def submit(deposit) = ... # returns a Clearing::Result, never raw HTTP
+  def status(deposit_id) = ...
+end
+```
+
+- `CheckDeposit` model: persistence, the state guard (`transition!` is a conditional `UPDATE`), no callbacks that call out.
+- Kafka consumer or Sidekiq job is a thin shell that calls `CheckDeposits::Process`.
+- Swapping partner banks touches one adapter.
+
+### L4. Testing strategy: spend tests where the money is
+
+From his testing talks: some tests are cheap and valuable, some are expensive and catch little; doubles are good at **your own** boundaries, risky when they fake behaviour you do not own. A 2-minute answer:
+
+| Test | What it proves | Cost | Value |
+|---|---|---|---|
+| State machine unit tests | Every legal transition works; every illegal one raises | Low | **High** |
+| Idempotency tests | Same key twice → one row, same response; same check by two users → second rejected | Low | **High** |
+| `CheckDeposits::Process` with fakes for OCR, fraud, ledger, clearing | Workflow branches (reject, credit) | Low | High |
+| Adapter **contract tests** against recorded partner responses (incl. timeout, 4xx, duplicate) | Our gateway maps their world to ours correctly | Medium | **High** (this is where bugs hide) |
+| Ledger property test: postings always sum to zero; replay never double-posts | Money invariants | Medium | **High** |
+| Reconciliation tests with fixture settlement and return files | Breaks are found and classified | Medium | High |
+| One end-to-end happy path in staging against partner sandbox | Wiring | High | Medium; keep to one or two |
+
+Line to use: "I would not mock the partner bank's behaviour in the workflow tests. I'd fake *our* adapter interface there, and test the adapter itself against recorded real responses."
+
+### L5. Many teams, one codebase
+
+His team-scaling talks point at ownership. Say where the boundaries are:
+
+- **Deposits** team owns `check_deposits`, the workflow and the partner adapter. **Ledger** team owns postings and balances; deposits call it through a public API only, never its tables.
+- Enforce boundaries in a Rails monolith with packages (e.g. Packwerk-style) or as separate services; either is fine at ~20 writes/s, so pick by **team ownership**, not by load.
+- Events (`DepositCredited`, `DepositReturned`) are the contract between teams; version them.
+
+### How this changes the 50 + 10 clock
+
+| Minutes | Change |
+|---|---|
+| 12–17 (API) | Add one sentence: "Idempotency key is required; same key, same response." |
+| 30–40 (money pass) | Draw the `clearing_attempts` and `partner_events` tables next to Postgres; say "intent before call, unknown is a real state". |
+| 45–50 (failure walk) | Walk the **partner timeout** case (L1), not just the client retry. |
+| 50–60 (deep dive) | Lead with **L1**, then offer **L4** (testing) or **L2** (audit data). Keep L3 and L5 ready if he asks "how would you build this in Rails?" or "who owns what?". |
 
 ---
 
