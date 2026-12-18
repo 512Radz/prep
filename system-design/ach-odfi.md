@@ -49,28 +49,7 @@ GET  /accounts/{id}/balance      -> { ledger_balance, available_balance, pending
 
 The final design. Each requirement below walks through the part of it that serves that requirement.
 
-```mermaid
-flowchart TB
-  APP[Member app] --> TS[Transfer service<br/>validation, limits, idempotency]
-  TS --> TDB[(Transfers DB)]
-  TS --> L[Ledger service<br/>ledger + available balance, holds]
-  L --> LDB[(Ledger DB)]
-  SCH[Cutoff scheduler] --> FB[NACHA file builder]
-  TDB --> FB
-  FB --> FS[(File store<br/>immutable + hash)]
-  FS --> SF[SFTP sender] --> BANK((Partner bank))
-  BANK --> SP[SFTP poller<br/>returns, settlement report]
-  SP --> FS
-  SP --> RP[Return processor<br/>match by trace number]
-  RP --> TDB
-  RP --> L
-  RP --> RISK[Risk / collections<br/>negative balances]
-  SJ[Settlement + availability job] --> TDB
-  SJ --> L
-  POL[(Availability policy<br/>versioned)] --> SJ
-  CARD[Card auth, transfers out] -->|available balance only| L
-  TDB --> OB[(Outbox)] --> K[[Events]] --> N[Notifications]
-```
+![High-level design](img/ach-odfi-hld.svg)
 
 ### 1) Members should be able to move money in and out
 1. Transfer service validates the request (limits, account linked) and saves a Transfer `PENDING` with a unique idempotency key.

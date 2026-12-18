@@ -54,27 +54,7 @@ Merchants authenticate with an API key. The card number is never in this API: ch
 
 The final design. Each requirement below walks through the part of it that serves that requirement.
 
-```mermaid
-flowchart TB
-  C[Checkout JS] -->|card number| V[(Card vault / tokenizer)]
-  M[Merchant server] -->|card_token + Idempotency-Key| GW[API gateway<br/>auth, rate limit]
-  GW --> PS[Payment service<br/>state machine]
-  PS --> DB[(Payments DB<br/>payments + attempts<br/>sharded by merchant)]
-  PS --> RK[Risk service]
-  PS --> RT[Acquirer router<br/>versioned routing config]
-  RT --> A1[Adapter: acquirer A]
-  RT --> A2[Adapter: acquirer B]
-  A1 --> N((Card networks + issuing banks))
-  A2 --> N
-  RS[Unknown-status resolver] --> RT
-  RS --> DB
-  DB --> OB[(Outbox)] --> K[[Event stream]]
-  K --> WH[Webhook service] --> M
-  K --> L[Ledger service<br/>double-entry]
-  L --> LDB[(Ledger DB)]
-  SF[Acquirer settlement files] --> RC[Reconciler] --> L
-  L --> PO[Payout service] --> MB((Merchant bank))
-```
+![High-level design](img/payment-processor-hld.svg)
 
 ### 1) Merchants should be able to create a payment and charge a card
 1. Checkout JS sends the card number to the **card vault**, which returns a token. Only the vault is in PCI scope.

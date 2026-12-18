@@ -51,21 +51,7 @@ POST /policies/{use_case}/versions/{v}/rollout  { mode: shadow | ramp, percent }
 
 The final design. Each requirement below walks through the part of it that serves that requirement.
 
-```mermaid
-flowchart TB
-  P[Product services<br/>card auth, transfers, SpotMe] --> DS[Decision service<br/>stateless]
-  DS --> PC[Policy cache in memory<br/>live + shadow + ramp]
-  DS --> FS[(Online feature store)]
-  DS --> MS[Model serving]
-  DS --> DL[[Decision log]]
-  EV[[Transaction + login events]] --> SPR[Stream processor<br/>velocity counters] --> FS
-  UI[Policy editor] --> REG[(Policy registry<br/>versions + approvals)]
-  REG -->|push on publish| PC
-  DL --> WH[(Warehouse<br/>decisions + feature snapshots)]
-  WH --> BT[Backtest job]
-  REG --> BT
-  WH --> GR[Guardrail monitor] -->|auto rollback| REG
-```
+![High-level design](img/decision-platform-hld.svg)
 
 ### 1) Product services should be able to request a decision
 1. Product calls `/decisions` with its own timeout.

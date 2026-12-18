@@ -51,31 +51,7 @@ POST /transfers/{id}/cancel          (only before it reaches the rail)
 
 The final design. Each requirement below walks through the part of it that serves that requirement.
 
-```mermaid
-flowchart TB
-  APP[Member app / product services] --> TS[Transfer service<br/>quote, idempotency, state machine]
-  TS --> RISK[Limits + risk<br/>versioned policy]
-  TS --> TDB[(Transfers DB)]
-  TS --> L[Ledger service<br/>holds + postings]
-  L --> LDB[(Ledger DB)]
-  TS -->|member to member| L
-  TS -->|external| WF[Workflow orchestrator<br/>durable, idempotent steps]
-  WF --> RT{Rail router<br/>versioned config}
-  RT --> ACH[ACH adapter]
-  RT --> RTP[RTP / FedNow adapter]
-  RT --> PTC[Push-to-card adapter]
-  ACH --> BANK((Partner bank))
-  RTP --> BANK
-  PTC --> NET((Card network))
-  BANK -->|confirmations, returns| IN[Inbound processor]
-  NET --> IN
-  IN --> WF
-  WF --> L
-  WF --> TDB
-  TDB --> OB[(Outbox)] --> K[[Event stream]]
-  K --> N[Notifications]
-  K --> RC[Reconciliation per rail]
-```
+![High-level design](img/move-money-system-hld.svg)
 
 ### 1) Members should be able to send money to another member
 Both accounts live in our ledger, so this is one database transaction: debit sender, credit receiver, mark the Transfer `COMPLETED`. Unique idempotency key on the Transfer stops double taps. Most volume is this path, so keep it simple and fast.
