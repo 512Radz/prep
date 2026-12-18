@@ -1,110 +1,134 @@
 # Move money system
 
-> **One-line answer.** One internal "money movement" API that every product calls. It owns the transfer state machine, the ledger holds, limits and risk, then hands the transfer to a **rail adapter** (book, ACH, RTP/FedNow, card push). Products never talk to rails directly.
+> **Understanding the problem.** At a neobank, many products move money: sending to a friend, paying out to an external bank, instant cash-out to a debit card. A move money system is the one internal platform they all call. It decides which payment rail to use (internal book transfer, ACH, RTP/FedNow, push-to-card), reserves the money, sends it, and tracks it until it's final. Rails differ wildly: book transfers are instant, ACH takes days and can be returned, instant rails are final but can time out.
 
-## 1. Requirements
+## Functional requirements
 
-**Functional**
-1. Product teams create a transfer: `from`, `to`, amount, speed (instant / same day / standard).
-2. Rails: internal book transfer (member to member), ACH in/out, instant (RTP / FedNow / Visa Direct push-to-card).
-3. Check limits and risk, place a hold, move the money, notify.
-4. Status for the member, and full history for ops and audit.
-5. Handle returns and reversals that arrive days later.
+**Core requirements**
+1. Members should be able to send money from their account to another member or to an external account/card.
+2. Members should be able to choose speed (instant or standard) and see the fee and arrival time before sending.
+3. Members should be able to see the status of a transfer until it completes or fails.
+4. The system should handle money coming back later (returns and reversals).
 
-**Non-functional**
-- Exactly-once effect on balances. A transfer is never lost or doubled.
-- Available balance is always right (no spending money that is still in flight).
-- Rail-agnostic core, easy to add a rail.
-- Audit: every decision, config version and raw rail response kept.
+**Below the line (out of scope)**
+- Linking and verifying external accounts (assume done)
+- Receiving inbound transfers from other banks
+- International transfers
 
-**Scale:** ~20M members, 5M transfers/day ≈ 60 TPS avg, 600 TPS peak (payday mornings). Book transfers ~70%.
+## Non-functional requirements
 
-## 2. Core entities
-| Entity | Key fields |
-|---|---|
-| `Transfer` | id, idempotency_key, source, destination, amount, speed, **rail**, status, config_version |
-| `RailAttempt` | id, transfer_id, rail, external_ref, request, raw response, status |
-| `Hold` | account, amount, transfer_id, expires_at |
-| `LedgerEntry` | journal_id, account, dr/cr, amount |
-| `LimitPolicy` | version, per-member daily / per-rail / velocity rules |
-| `ExternalAccount` | member, routing/acct token, verification method, status |
+**Core requirements**
+1. Exactly-once effect on balances: a transfer is never doubled or lost.
+2. Members can never spend money that is already on its way out.
+3. Adding a new rail should not change the core.
+4. Every decision is auditable (limits, rail choice, raw rail responses).
+5. ~600 transfers/second at peak (payday mornings), book transfers in under 500 ms.
 
-## 3. API
+**Below the line**
+- Multi-region failover
+- Building the fraud models themselves
+
+## Core entities
+- **Account**: a member's balance, with ledger and available balance.
+- **Transfer**: one request to move money; source, destination, amount, speed, rail, status.
+- **Hold**: money reserved on an account for an in-flight transfer.
+- **Rail attempt**: one submission to a rail, with its external reference and raw response.
+- **Ledger entry**: immutable debit/credit.
+- **Limit policy**: versioned rules for how much can move, how fast, on which rail.
+
+## API
 ```
-POST /transfers   Idempotency-Key
-  {source_account, destination, amount, speed}
-  -> {transfer_id, status, rail, eta, fee}
-GET  /transfers/{id}
-POST /transfers/{id}/cancel           (only before submit to rail)
-GET  /quotes?amount&speed&destination -> rail options + fee + eta
-Events: transfer.created | held | submitted | completed | failed | returned
+GET  /transfers/quote?amount=&destination=&speed=
+  -> [{ rail, fee, eta }]
+POST /transfers                      Idempotency-Key: <key>
+  { source_account_id, destination, amount, speed }
+  -> Transfer { id, status, eta }
+GET  /transfers/{id}                 -> Transfer
+POST /transfers/{id}/cancel          (only before it reaches the rail)
 ```
 
-## 4. High-level design
+## High-level design
+
+The final design. Each requirement below walks through the part of it that serves that requirement.
+
 ```mermaid
 flowchart TB
-  APP[Member app / product services] --> MM[Money movement API]
-  MM --> LIM[Limits + risk<br/>decision platform]
-  MM --> DB[(Transfers DB<br/>state machine)]
-  MM --> LED[Ledger<br/>holds + postings]
-  MM --> ORCH[Workflow orchestrator<br/>durable, retries]
-  ORCH --> R{Rail router}
-  R --> BOOK[Book adapter<br/>same ledger]
-  R --> ACH[ACH adapter<br/>Nacha files via ODFI]
-  R --> RTP[RTP / FedNow adapter]
-  R --> PTC[Push-to-card adapter]
-  ACH --> BANK[(Partner bank)]
+  APP[Member app / product services] --> TS[Transfer service<br/>quote, idempotency, state machine]
+  TS --> RISK[Limits + risk<br/>versioned policy]
+  TS --> TDB[(Transfers DB)]
+  TS --> L[Ledger service<br/>holds + postings]
+  L --> LDB[(Ledger DB)]
+  TS -->|member to member| L
+  TS -->|external| WF[Workflow orchestrator<br/>durable, idempotent steps]
+  WF --> RT{Rail router<br/>versioned config}
+  RT --> ACH[ACH adapter]
+  RT --> RTP[RTP / FedNow adapter]
+  RT --> PTC[Push-to-card adapter]
+  ACH --> BANK((Partner bank))
   RTP --> BANK
-  BANK -->|returns, confirmations| IN[Inbound processor] --> ORCH
-  DB --> OB[(Outbox)] --> BUS[[Event bus]] --> NOTIF[Notifications] & RECON[Reconciliation]
+  PTC --> NET((Card network))
+  BANK -->|confirmations, returns| IN[Inbound processor]
+  NET --> IN
+  IN --> WF
+  WF --> L
+  WF --> TDB
+  TDB --> OB[(Outbox)] --> K[[Event stream]]
+  K --> N[Notifications]
+  K --> RC[Reconciliation per rail]
 ```
 
-**Flow (outbound ACH, standard speed):**
-1. Insert `Transfer(CREATED)` with unique idempotency key.
-2. Limits and risk decision (sync). Record the decision and policy version on the transfer.
-3. Ledger: **hold** the amount on the source (available balance drops, ledger balance doesn't).
-4. Orchestrator picks the rail: book if both are members, else by speed, amount and cost.
-5. ACH adapter queues it for the next batch window; status `SUBMITTED` with the trace number.
-6. Settlement date passes: post the hold as a debit, status `COMPLETED`. Return within the window: reverse, status `RETURNED`.
+### 1) Members should be able to send money to another member
+Both accounts live in our ledger, so this is one database transaction: debit sender, credit receiver, mark the Transfer `COMPLETED`. Unique idempotency key on the Transfer stops double taps. Most volume is this path, so keep it simple and fast.
 
-## 5. State machine
-```mermaid
-stateDiagram-v2
-  [*] --> CREATED
-  CREATED --> REJECTED: limits / risk
-  CREATED --> HELD
-  HELD --> SUBMITTED: rail accepted
-  HELD --> FAILED: rail rejected (release hold)
-  SUBMITTED --> UNKNOWN: timeout
-  UNKNOWN --> SUBMITTED: status query
-  SUBMITTED --> COMPLETED
-  COMPLETED --> RETURNED: late return / reversal
-```
+### 2) Members should be able to send money to an external account or card
+1. Transfer service checks limits and risk, saves the Transfer (`CREATED`).
+2. Ledger places a **hold**: available balance drops now, ledger balance later.
+3. The **workflow orchestrator** runs durable steps keyed by transfer id: pick rail → submit → wait for result → post or release the hold.
+4. **Rail adapters** hide each rail behind one interface (`submit`, `status`), so the core never sees rail formats.
 
-## 6. Deep dives
+### 3) Members should choose speed and see fee and ETA
+The **rail router** uses a versioned policy: speed, amount, destination type, rail health and cost. `/quote` runs the same policy without side effects, and the Transfer records which policy version picked its rail.
 
-**Book transfers are one DB transaction.** Same ledger, so debit A and credit B in one journal, idempotent on transfer id. No orchestration needed. This is most of the volume, so keep it fast.
+### 4) Members should see status, and money that comes back is handled
+Rail results and later returns come back through an **inbound processor**, matched by our external reference. The workflow posts or reverses ledger entries and the status change goes out as an event.
 
-**External rails need a durable workflow.** Use a workflow engine (Temporal-style) or a DB-backed state machine with a poller. Each step is idempotent and keyed by transfer id. Steps: hold → submit → await confirmation → post / release.
+## Potential deep dives
 
-**Holds and available balance.** `available = ledger_balance - active_holds`. Holds have an expiry and a sweeper, but a hold on a `SUBMITTED` transfer never expires on its own; only a rail outcome releases it.
+### 1) How do we make sure a transfer moves money exactly once?
+**Bad solution: call the rail, then update the DB.** If we crash between the two, we don't know if money moved, and a retry sends it again.
 
-**Instant rails and the unknown outcome.** RTP/FedNow are final once accepted. On timeout, do not resend with a new id; query by our message id, keep the hold, show "processing". Only release on a definitive reject.
+**Good solution: idempotency key + state machine.** Unique client key on the Transfer, and every step only runs from the right state. Stops duplicate requests, but crashes mid-call are still a gap.
 
-**Inbound money (ACH credit, RTP receive).** Same pipeline in reverse: match to member, risk check, post credit, publish event. Unmatched goes to a suspense account and an ops queue.
+**Great solution: durable workflow with idempotent steps.** Write the attempt before calling the rail, pass our attempt id as the rail's idempotency key, and resume from the last recorded step after a crash (Temporal-style engine or a DB-backed state machine with a poller).
 
-**Rail choice and limits are versioned config.** "Instant up to $X, fee Y%", per-member caps. Every transfer records the policy version that decided it, so you can explain any past decision.
+### 2) How do we stop members spending money that is in flight?
+**Bad solution: debit at the end.** Between request and completion the member can spend the same money twice.
 
-**Reconciliation.** Daily: our ledger vs partner bank statement per rail. Breaks to a queue owned by payment ops, alerting if the total drifts.
+**Good solution: debit up front.** Correct balance, but every failure or return needs a reversal entry, and the ledger gets noisy.
 
-## 7. Tradeoffs
-- **Orchestration (central workflow) vs choreography (events):** orchestration, because money needs one place that knows the state and can be asked "where is it?".
-- **Reserve then move (hold) vs debit up front:** hold, because rails fail and returns are common; reversing a hold is cleaner than reversing a debit.
-- **One DB vs per-rail stores:** one transfers DB, per-rail detail in `RailAttempt`.
+**Great solution: holds.** `available = ledger_balance − active holds`. Hold at request, convert to a debit on success, release on a definite failure. A hold on a submitted transfer never expires by itself; only a rail outcome releases it.
 
-## 8. Where the interviewer will probe
-- "Member double taps send." (idempotency key from the client, unique constraint)
-- "RTP call times out. Do you show success?" (no: processing; keep hold; query)
-- "ACH return 3 days later after the member spent the money." (negative balance, collections, and a risk signal for next time)
-- "Add a new rail next quarter." (new adapter + router config, no core change)
-- "How do you test it?" (fake rail adapters with scripted faults; replay a day of rail files in staging)
+### 3) What do we do when an instant rail times out?
+**Bad solution: mark it failed and release the hold.** RTP payments are final. If it actually went through, the member now has the money twice.
+
+**Good solution: mark it unknown and keep the hold.** Show "processing", query the rail by our message id.
+
+**Great solution: unknown + query + reconcile + ownership.** Query with backoff, then the daily rail statement settles it. Unknowns past an SLA page the payments on-call team; the runbook says who decides.
+
+### 4) How do we add a new rail without touching the core?
+**Bad solution: if/else per rail in the transfer service.** Every rail change is a risky core deploy.
+
+**Good solution: adapter interface per rail.** Core only knows `submit` and `status`.
+
+**Great solution: adapters + routing as versioned config + contract tests.** A fake adapter per rail with scripted faults (timeout, reject, late success) runs the same test suite as the real one.
+
+## What is expected at each level?
+
+### Mid-level
+Book transfer in one transaction, an external transfer with a status field, basic idempotency.
+
+### Senior
+Holds vs ledger balance, a durable workflow, adapters per rail, timeouts as unknown, returns handled as reversals.
+
+### Staff+
+Explains the rail tradeoffs (finality, cost, return risk), versioned routing and limits policy with audit, reconciliation per rail, testing with fault-injecting fakes, and clear ownership between the platform and product teams.

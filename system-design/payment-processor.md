@@ -1,114 +1,133 @@
 # Build a fin platform: payment processor
 
-> **One-line answer.** A merchant-facing API that turns a card payment into an auth, a capture and a settled payout. Every external call is written down *before* it happens, every outcome (including "unknown") is a state, and a double-entry ledger is the only source of truth for money.
+> **Understanding the problem.** A payment processor (think Stripe) lets merchants take card payments without talking to card networks themselves. The merchant's checkout sends card details, we ask the card network and the customer's bank to approve, then we move the money to the merchant a day or two later. The hard part is that the network is slow, flaky and asynchronous, while money must never be lost or charged twice.
 
-## 1. Requirements
+## Functional requirements
 
-**Functional (scope these first, out loud)**
-1. Merchant creates a payment (card) and gets a sync result: approved / declined / pending.
-2. Authorize, then capture (full or partial); void an auth; refund a capture.
-3. Merchant gets webhooks for every state change.
-4. Daily settlement: reconcile with the acquirer, pay merchants out net of fees.
+**Core requirements**
+1. Merchants should be able to create a payment for an amount and charge a customer's card.
+2. Merchants should be able to capture, void or refund a payment.
+3. Merchants should be able to see the status of a payment and get notified when it changes.
+4. Merchants should get paid out the money they collected, minus fees.
 
-**Out of scope:** onboarding/KYB, disputes UI, multi-currency FX (mention as follow-ups).
+**Below the line (out of scope)**
+- Merchant onboarding and KYB
+- Disputes and chargebacks
+- Multi-currency and FX
+- Subscriptions and invoicing
 
-**Non-functional**
-- **Correctness over availability** for money: never double charge, never lose a charge.
-- Auth latency p99 < 1.5 s end to end (network is most of it).
-- 99.99% for the payment API; durability of every accepted request.
-- Auditable: keep every request and every raw processor response.
-- PCI: card data never touches most services.
+## Non-functional requirements
 
-**Scale (round numbers)**: 10M payments/day ≈ 115 TPS avg, 1–2K TPS peak (Black Friday 10×). Ledger: ~4 entries/payment → 40M rows/day.
+**Core requirements**
+1. The system should never charge a customer twice or lose a payment (correctness over availability).
+2. The system should be secure: raw card numbers are isolated (PCI) and every request is authenticated.
+3. The system should be durable and auditable: every request and every network response is kept.
+4. The system should handle 10K payments per second at peak with authorization in under ~2 seconds.
 
-## 2. Core entities
-| Entity | Key fields |
-|---|---|
-| `Merchant` | id, fee plan version, payout account, webhook URL |
-| `PaymentIntent` | id, merchant_id, amount, currency, **idempotency_key**, status |
-| `Attempt` | id, payment_id, processor, request, **raw response**, outcome, latency |
-| `Capture` / `Refund` | id, payment_id, amount, status |
-| `LedgerEntry` | txn_id, account, debit/credit, amount (immutable) |
-| `Token` | vault token ↔ PAN (lives only in the PCI vault) |
-| `SettlementRecord` | from acquirer file: payment ref, amount, fee, date |
+**Below the line**
+- Multi-region active-active
+- Fraud models (assume a risk service exists)
 
-## 3. API
+## Core entities
+- **Merchant**: who gets paid; fee plan, payout account, webhook URL.
+- **Payment**: one intent to charge an amount; has a status and an idempotency key.
+- **Attempt**: one call to a card network/acquirer for a payment, with its raw response.
+- **Refund**: money going back to the customer for a payment.
+- **Ledger entry**: an immutable debit or credit that records where money is.
+- **Payout**: a transfer of a merchant's balance to their bank.
+
+## API
 ```
-POST /v1/payments            Idempotency-Key: <uuid>
-  {amount, currency, card_token, capture: "auto"|"manual"}
-  -> {id, status: authorized|declined|pending, decline_code}
-POST /v1/payments/{id}/capture   {amount}
-POST /v1/payments/{id}/void
-POST /v1/payments/{id}/refunds   {amount}   Idempotency-Key
-GET  /v1/payments/{id}
-Webhook -> merchant: payment.authorized | captured | failed | refunded
-```
+POST /payments                     Idempotency-Key: <key>
+  { amount, currency, card_token, capture: "auto" | "manual" }
+  -> Payment { id, status }
 
-## 4. High-level design
+POST /payments/{id}/capture  { amount }
+POST /payments/{id}/void
+POST /payments/{id}/refunds  { amount }      Idempotency-Key: <key>
+GET  /payments/{id}                          -> Payment
+Webhook to merchant: payment.succeeded | payment.failed | refund.succeeded
+```
+Merchants authenticate with an API key. The card number is never in this API: checkout sends it straight to our vault and gets back a `card_token`.
+
+## High-level design
+
+The final design. Each requirement below walks through the part of it that serves that requirement.
+
 ```mermaid
 flowchart TB
-  M[Merchant / checkout JS] -->|PAN| V[(PCI vault / tokenizer)]
-  M -->|token + Idempotency-Key| GW[API gateway<br/>auth, rate limit]
+  C[Checkout JS] -->|card number| V[(Card vault / tokenizer)]
+  M[Merchant server] -->|card_token + Idempotency-Key| GW[API gateway<br/>auth, rate limit]
   GW --> PS[Payment service<br/>state machine]
-  PS --> DB[(Payments DB<br/>intents + attempts)]
-  PS --> RK[Risk check]
-  PS --> RT[Processor router]
-  RT --> A1[Adapter: Acquirer A]
-  RT --> A2[Adapter: Acquirer B]
-  A1 --> NET((Card networks / issuer))
-  PS --> OB[(Outbox)] --> K[[Event bus]]
-  K --> LG[Ledger service]
-  K --> WH[Webhook sender]
-  SF[Settlement files] --> RC[Reconciler] --> LG
-  LG --> PO[Payout service]
+  PS --> DB[(Payments DB<br/>payments + attempts<br/>sharded by merchant)]
+  PS --> RK[Risk service]
+  PS --> RT[Acquirer router<br/>versioned routing config]
+  RT --> A1[Adapter: acquirer A]
+  RT --> A2[Adapter: acquirer B]
+  A1 --> N((Card networks + issuing banks))
+  A2 --> N
+  RS[Unknown-status resolver] --> RT
+  RS --> DB
+  DB --> OB[(Outbox)] --> K[[Event stream]]
+  K --> WH[Webhook service] --> M
+  K --> L[Ledger service<br/>double-entry]
+  L --> LDB[(Ledger DB)]
+  SF[Acquirer settlement files] --> RC[Reconciler] --> L
+  L --> PO[Payout service] --> MB((Merchant bank))
 ```
 
-**Happy path (auth):**
-1. Checkout JS sends the PAN straight to the vault and gets a token, so merchant and core services stay out of PCI scope.
-2. `POST /payments` with an idempotency key. Payment service inserts `PaymentIntent(status=CREATED)` with a unique `(merchant_id, idempotency_key)`.
-3. Risk check (sync, budget ~100 ms, fail-open below a threshold amount).
-4. Insert `Attempt(status=SENT)` **and commit**, then call the acquirer adapter.
-5. Store the full raw response on the attempt, move intent to `AUTHORIZED` / `DECLINED`, and write an outbox row in the same transaction.
-6. Outbox relay publishes the event; ledger posts the entries, webhooks fan out.
+### 1) Merchants should be able to create a payment and charge a card
+1. Checkout JS sends the card number to the **card vault**, which returns a token. Only the vault is in PCI scope.
+2. Merchant calls `POST /payments` with the token. The **payment service** saves a Payment (`PENDING`) and an Attempt.
+3. The **acquirer adapter** detokenizes inside the vault boundary and sends an authorization to the card network.
+4. The response is saved on the Attempt and the Payment becomes `AUTHORIZED` or `DECLINED`.
 
-## 5. State machine
-```mermaid
-stateDiagram-v2
-  [*] --> CREATED
-  CREATED --> AUTH_PENDING: attempt sent
-  AUTH_PENDING --> AUTHORIZED
-  AUTH_PENDING --> DECLINED
-  AUTH_PENDING --> UNKNOWN: timeout / 5xx
-  UNKNOWN --> AUTHORIZED: status query / recon
-  UNKNOWN --> DECLINED
-  AUTHORIZED --> CAPTURED
-  AUTHORIZED --> VOIDED
-  CAPTURED --> SETTLED: acquirer file
-  CAPTURED --> REFUNDED
-```
+### 2) Merchants should be able to capture, void or refund
+Same path. Capture and refund are new Attempts against the same Payment; the payment service checks the state machine first (you can't refund more than you captured, can't capture a voided payment).
 
-## 6. Deep dives
+### 3) Merchants should see status and get notified
+Every status change is written with an outbox row in the same transaction. The **webhook service** delivers events at least once, signed, with retries.
 
-**Timeouts are unknown, not failed.** The DB write and the processor call can't be atomic. So: write the attempt first, call, then record. On timeout the payment goes to `UNKNOWN`; a resolver queries the acquirer by our attempt id (sent as their idempotency key / order ref) and, failing that, the next settlement file decides. Never retry an auth with a new id, that is a double charge. Tell the merchant `pending`.
+### 4) Merchants should get paid out
+The **ledger** records each capture (receivable from the acquirer, payable to the merchant, fee revenue). The acquirer's daily settlement file is reconciled against it, and the **payout service** sends merchants their payable balance.
 
-**Idempotency at two layers.** Inbound: unique `(merchant, key)` plus a stored response, so a retry returns the same body. Outbound: our attempt id goes to the acquirer as their idempotency key.
+## Potential deep dives
 
-**Ledger.** Double-entry, append-only. Auth = no money moves (optional memo hold). Capture: debit `acquirer_receivable`, credit `merchant_payable`, credit `fee_revenue`. Refund reverses. Balances are sums; corrections are new entries.
+### 1) How do we avoid charging a customer twice?
+**Bad solution: retry on failure.** If the network call fails, call it again. A timeout doesn't mean it failed; the first call may have approved, so you charge twice.
 
-**Settlement and recon.** Acquirer sends a daily file. Three-way match: our captures vs file vs bank deposit. Mismatches go to a break queue with an owner and an SLA. Payout = `merchant_payable` minus reserve, on the merchant's schedule.
+**Good solution: idempotency key on our API.** Unique `(merchant_id, idempotency_key)` and store the response, so a merchant retry returns the first answer. This stops merchant-side duplicates but not our own retries to the network.
 
-**Multi-acquirer routing.** Adapters behind one interface (`authorize`, `capture`, `refund`, `status`) so the core never sees vendor JSON. Router picks by BIN, cost, health. Route rules are **versioned config**, and each attempt records which version picked it.
+**Great solution: idempotency end to end.** Also send our Attempt id to the acquirer as their idempotency key, and only ever retry with the same id. Write the Attempt row **before** the call so a crash mid-call leaves a record to check.
 
-**Webhooks.** At-least-once from the outbox, signed (HMAC), exponential retry for 3 days, event ids so merchants dedupe.
+### 2) What happens when the card network times out?
+**Bad solution: mark it failed.** The customer may have been charged. Now you've told the merchant "failed" and they ask the customer to pay again.
 
-## 7. Tradeoffs to say out loud
-- **Sync auth vs async:** sync because checkout needs an answer; async everything after.
-- **SQL (Postgres, sharded by merchant)** for intents and ledger: we need transactions and unique constraints more than write scale.
-- **Fail-open vs fail-closed risk:** fail-open under a small amount, closed above; that limit is config.
+**Good solution: mark it unknown and query.** Status `UNKNOWN`, tell the merchant `pending`, and a resolver asks the acquirer for the attempt's status by our id.
 
-## 8. Where the interviewer will probe
-- "The acquirer times out. What does the merchant see, and what happens next?"
-- "How do you prove you never double captured?" (unique constraints + recon + ledger invariants: sum of debits = credits per txn)
-- "Acquirer A goes down mid-day." (circuit breaker, router fails over new auths only; in-flight stay with A)
-- "How do you test this?" (fake acquirer adapter with scripted faults: timeout, 500, late success; contract tests per adapter)
-- "Who owns a break in recon?" (payments ops, with an alert and a runbook)
+**Great solution: query, then reconcile.** Query with backoff; if still unknown, the next settlement file decides. Every attempt that stays unknown past a deadline pages payments ops. A late "approved" after we gave up triggers an automatic void or refund.
+
+### 3) How do we keep money correct and auditable?
+**Bad solution: a balance column you update.** Concurrent updates and bugs silently corrupt it, and you can't explain how you got there.
+
+**Good solution: transaction log plus balance.** Better audit, but two sources of truth can drift.
+
+**Great solution: double-entry, append-only ledger.** Every movement is a journal whose debits equal its credits; balances are sums; corrections are new entries. Keep the raw network response of every attempt. Daily three-way recon: our ledger vs acquirer file vs bank deposit.
+
+### 4) How do we handle 10K payments per second?
+**Bad solution: one big database.** Fine at 100 TPS, falls over at peak.
+
+**Good solution: shard the Payments DB by merchant id.** Payments for one merchant stay together, so state changes are single-shard transactions.
+
+**Great solution: shard + async everything after authorization.** Only the authorization is synchronous. Ledger, webhooks and analytics consume the event stream, so a slow ledger never slows checkout. Multiple acquirers behind adapters with a router and circuit breakers, so one acquirer outage doesn't stop payments.
+
+## What is expected at each level?
+
+### Mid-level
+A working flow from checkout to authorization with a payments table and status. Knows card data should be tokenized. Needs some prompting on retries.
+
+### Senior
+Drives idempotency at both layers, treats timeouts as unknown, uses a double-entry ledger and an outbox for events. Explains reconciliation.
+
+### Staff+
+Frames everything around "the DB write and the network call can't be atomic". Brings up acquirer failover, versioned routing config, testing with a fake acquirer that injects timeouts, and who owns recon breaks.

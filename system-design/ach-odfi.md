@@ -1,146 +1,134 @@
 # ACH transfers and returns (ODFI)
 
-> **One-line answer.** Every ACH transfer is a record with a state machine and a trace number. Money is split into **ledger balance** and **available balance**: pushes out are held the moment the member asks, pulls in become spendable only when a versioned **funds-availability policy** says the return risk is acceptable. Returns are matched by trace number and posted as opposite-sign ledger entries, and a late return that drives a balance negative is a handled state, not a bug.
+> **Understanding the problem.** ACH is the slow, batch bank-to-bank network. When a member moves money between Chime and their external bank, the transfer looks done right away, but it actually goes out in a NACHA file over SFTP, settles in 1–3 days, and can still **fail days or weeks later** as a "return": a transaction for the same amount with the opposite sign (+$100 becomes −$100). We have to track every transfer, apply returns when they show up, and make sure members can't spend money that might be taken back.
 
-## 1. Requirements (from the prompt)
+## Functional requirements
 
-**Functional**
-1. Track member-initiated transfers both ways: **credit** (external bank → Chime, we originate an ACH *debit* to their bank) and **debit** (Chime → external bank, we originate an ACH *credit*).
-2. Batch them into NACHA files and send to the partner bank over SFTP.
-3. Ingest **returns** (days or weeks later, even after settlement), match each to its original transfer and reverse the money (+$100 becomes −$100).
-4. Members can never spend money that might later be taken back (or, where we accept some risk, it is capped and measured).
+**Core requirements**
+1. Members should be able to move money in (external bank → Chime, a "credit") and out (Chime → external bank, a "debit") at any time.
+2. The system should batch transfers into NACHA files and send them to the bank over SFTP.
+3. The system should apply returns that arrive later, even after the money was settled, and adjust the member's balance.
+4. Members should not be able to spend money that might later be taken back.
 
-**Given:** external account already linked and verified. Transfers any time. Settle in 1–3 days. Returns can arrive after settlement. No UI.
+**Below the line (out of scope)**
+- Linking and verifying external accounts (given: already linked and verified)
+- UI
+- Same Day ACH pricing, wires, instant rails
 
-**Non-functional**
-- Correct balances, always: no double posting of a transfer or a return.
-- Every transfer traceable: request → file → trace number → return.
-- Durable and auditable: keep every file we sent and received, byte for byte.
-- Never send the same transfer twice, never miss a file cutoff silently.
+## Non-functional requirements
 
-**Scale:** ~20M members, 1M ACH transfers/day ≈ 12/s average, bursty on payday. Return rate 1–3%. Throughput is small; **timing, matching and balance correctness are the hard parts.**
+**Core requirements**
+1. Balances are always correct: a transfer or a return is never applied twice or lost.
+2. Every transfer is traceable end to end: request → file → trace number → return.
+3. Durable and auditable: keep every file sent and received, byte for byte.
+4. No missed cutoffs and no duplicate files.
+5. ~1M transfers/day, bursty around payday. Throughput is low; correctness and timing are what matter.
 
-**ACH facts worth one breath:** most returns come within 2 banking days (R01 insufficient funds, R02 account closed, R03 no account). Consumer "unauthorized" returns (R05, R07, R10) can come up to **60 days** later. A return carries the original trace number.
+**Below the line**
+- Real-time fraud models (assume a risk service exists)
 
-## 2. Core entities
-| Entity | Key fields |
-|---|---|
-| `Transfer` | id, **idempotency_key**, member_id, external_account_id, direction (`PULL_IN` / `PUSH_OUT`), amount, status, **trace_number**, file_id, effective_date, settled_at, **available_at**, return_code, policy_version |
-| `NachaFile` | id, direction (out/in), window, sha256, storage path, status, sent_at, ack |
-| `ReturnEntry` | id, inbound file_id, **original_trace_number**, return code, amount, matched transfer_id, status |
-| `LedgerEntry` | journal_id, account, dr/cr, amount, ref (transfer or return id); append-only |
-| `Hold` | member account, amount, transfer_id, released_at |
-| `AvailabilityPolicy` | version, rules by member risk tier (release delay, instant-available cap) |
+## Core entities
+- **Member account**: holds a ledger balance (everything posted) and an available balance (what can be spent).
+- **Transfer**: one ACH movement; direction, amount, external account, status, trace number.
+- **NACHA file**: one batch file, outbound or inbound, stored with its hash.
+- **Return**: an inbound entry that reverses a transfer, with a return code (R01, R10...).
+- **Hold**: money set aside so it can't be spent.
+- **Ledger entry**: immutable debit/credit.
 
-**Balances** are derived from the ledger, per member:
-- `ledger_balance` = all posted entries.
-- `available_balance` = ledger_balance − holds − **settled but unreleased incoming funds**.
-
-Card auth, transfers out and SpotMe only ever read `available_balance`.
-
-## 3. API
+## API
 ```
-POST /ach/transfers         Idempotency-Key: <uuid>
-  {member_id, external_account_id, direction: "PULL_IN"|"PUSH_OUT", amount}
-  -> {transfer_id, status: "PENDING", expected_settle_date, expected_available_date}
-GET  /ach/transfers/{id}    -> status, trace_number, return_code, available_at
-GET  /members/{id}/balance  -> {ledger_balance, available_balance, pending_in, held}
-Events: ach.transfer.created | submitted | settled | funds_available | returned
+POST /transfers                  Idempotency-Key: <key>
+  { external_account_id, direction: "IN" | "OUT", amount }
+  -> Transfer { id, status: "PENDING", expected_settle_date }
+
+GET  /transfers/{id}             -> Transfer { status, trace_number, return_code }
+GET  /accounts/{id}/balance      -> { ledger_balance, available_balance, pending_in }
 ```
 
-## 4. High-level design
+## High-level design
+
+The final design. Each requirement below walks through the part of it that serves that requirement.
+
 ```mermaid
 flowchart TB
-  APP[Member app / API] --> TS[Transfer service<br/>validation, limits, idempotency]
+  APP[Member app] --> TS[Transfer service<br/>validation, limits, idempotency]
   TS --> TDB[(Transfers DB)]
-  TS --> LED[Ledger service<br/>entries, holds, balances]
+  TS --> L[Ledger service<br/>ledger + available balance, holds]
+  L --> LDB[(Ledger DB)]
   SCH[Cutoff scheduler] --> FB[NACHA file builder]
   TDB --> FB
-  FB --> FST[(File store<br/>immutable + sha256)]
-  FST --> SFTP[SFTP sender] --> BANK((Partner bank / ODFI))
-  BANK --> RCV[SFTP poller<br/>returns, settlement report]
-  RCV --> FST
-  RCV --> RP[Return processor<br/>match by trace number]
+  FB --> FS[(File store<br/>immutable + hash)]
+  FS --> SF[SFTP sender] --> BANK((Partner bank))
+  BANK --> SP[SFTP poller<br/>returns, settlement report]
+  SP --> FS
+  SP --> RP[Return processor<br/>match by trace number]
   RP --> TDB
-  RP --> LED
-  SET[Settlement + availability job] --> TDB
-  SET --> LED
-  POL[(Availability policy<br/>versioned)] --> SET
+  RP --> L
   RP --> RISK[Risk / collections<br/>negative balances]
-  TDB --> OB[(Outbox)] --> BUS[[Events]] --> NOTIF[Notifications]
+  SJ[Settlement + availability job] --> TDB
+  SJ --> L
+  POL[(Availability policy<br/>versioned)] --> SJ
+  CARD[Card auth, transfers out] -->|available balance only| L
+  TDB --> OB[(Outbox)] --> K[[Events]] --> N[Notifications]
 ```
 
-**Member pulls $100 in (credit to Chime):**
-1. `POST` with an idempotency key. Insert `Transfer(PENDING)`. Show $100 as `pending_in`; nothing spendable.
-2. Before the next cutoff the scheduler **freezes** a window: pending transfers get a `file_id` and trace numbers. File builder writes the NACHA file and stores it with its hash, then SFTP sends it. Status `SUBMITTED`.
-3. Settlement day (1–3 days later): post the credit to `ledger_balance`. Status `SETTLED`. Still **not spendable** unless policy says so.
-4. Availability job releases it at `available_at` (computed at settlement from policy + member risk tier). Status `AVAILABLE`.
-5. A return any time later: matched by trace number, post −$100, status `RETURNED`.
+### 1) Members should be able to move money in and out
+1. Transfer service validates the request (limits, account linked) and saves a Transfer `PENDING` with a unique idempotency key.
+2. **Money out:** ledger places a **hold** right away, so available balance drops and the member can't spend it twice.
+3. **Money in:** nothing becomes spendable yet; the app shows it as "pending".
 
-**Member pushes $100 out (debit from Chime):**
-1. Place a **hold** for $100 at request time, so available balance drops immediately.
-2. File, send, settle: convert the hold into a posted debit.
-3. A return (e.g. R03 no such account): money comes back, post +$100, status `RETURNED`, notify the member.
+### 2) The system should batch transfers into NACHA files and send them over SFTP
+1. Before each bank cutoff, the **cutoff scheduler** freezes a batch: pending transfers get a file id and a trace number.
+2. **File builder** writes the NACHA file and stores it with its hash **before** sending.
+3. **SFTP sender** uploads it and records the bank's acknowledgement. Transfers become `SUBMITTED`.
+4. On settlement day (1–3 days), a settlement job posts the ledger entries. Transfers become `SETTLED`.
 
-## 5. Transfer state machine
-```mermaid
-stateDiagram-v2
-  [*] --> PENDING
-  PENDING --> CANCELLED: before file freeze
-  PENDING --> SUBMITTED: in a sent file
-  SUBMITTED --> SETTLED: settlement date
-  SETTLED --> AVAILABLE: policy release (pulls)
-  SUBMITTED --> RETURNED: early return
-  SETTLED --> RETURNED: return in window
-  AVAILABLE --> RETURNED: late return (up to 60 days)
-  RETURNED --> [*]
-```
+### 3) The system should apply returns that arrive later
+1. **SFTP poller** picks up return files, stores them, skips any file it has seen (by hash).
+2. **Return processor** matches each return to its Transfer by the original trace number.
+3. Ledger posts the opposite-sign entry. Transfer becomes `RETURNED` with the return code.
+4. If the balance goes negative, risk/collections opens a case.
 
-## 6. Return handling
-```mermaid
-sequenceDiagram
-  participant B as Partner bank
-  participant P as SFTP poller
-  participant R as Return processor
-  participant T as Transfers DB
-  participant L as Ledger
-  B->>P: return file (R01, original trace)
-  P->>P: store raw file + hash, skip if hash seen
-  P->>R: parsed return entries
-  R->>T: find transfer by original trace number
-  R->>L: post opposite-sign entry (idempotent on trace + code)
-  R->>T: status RETURNED, return_code R01
-  R-->>R: balance below zero? open negative-balance case
-```
+### 4) Members should not spend money that might be taken back
+`available = ledger_balance − holds − settled-but-not-released money in`. An **availability job** releases incoming money when a versioned policy says it's safe for that member's risk tier. Everything that spends money reads available balance, never ledger balance.
 
-## 7. Deep dives
+## Potential deep dives
 
-**Not spending money that can come back (the core of the question).** Three layers:
-1. **Pending is never spendable.** Before settlement a pull is only `pending_in`.
-2. **Settled is not automatically spendable.** Release at settlement + N banking days, with N from a versioned policy by risk tier: a new member or new external account waits past the 2-day window that covers most returns (R01/R02/R03); a long-tenured member with direct deposit gets it at settlement. Each transfer records `policy_version`, so any release can be explained later.
-3. **The 60-day tail can't be fully held,** or the product is unusable. Accept it with a cap: a per-member limit on "available but still returnable" money, velocity limits on pulls, and no new pulls while a return is open. That is a business risk call owned by the risk team, so it lives in config, not code.
+### 1) How do we keep members from spending money that might be returned?
+**Bad solution: available as soon as they ask.** Member pulls $500 from an account with $0, spends it, the R01 (insufficient funds) arrives two days later, and Chime eats the loss.
 
-**Return matching.** Match on the original trace number in the return addenda, with amount as a check. A unique constraint on `(original_trace_number, return_code)` makes reprocessing a file harmless. No match goes to a suspense account and an ops queue with an SLA. Keep the raw return record.
+**Good solution: available at settlement.** Safer, but most returns (R01 no funds, R02 closed, R03 no account) arrive within 2 banking days, often right after settlement.
 
-**Late return after the member spent it.** Post the −$100 anyway; the ledger must match reality. If the balance goes negative, open a `NEGATIVE_BALANCE` case: freeze outgoing money, notify, recover from the next deposit, and act on the code (R02/R03: unlink the account; R10 unauthorized: block and send to fraud).
+**Great solution: risk-based release with a cap.** Release at settlement + N days, where N comes from a versioned policy: new members or new external accounts wait past the 2-day return window; trusted members with direct deposit get it at settlement. Unauthorized returns can arrive up to **60 days** later, which you can't hold for, so cap "available but still returnable" money per member, limit pull velocity, and block new pulls while a return is open. Each Transfer records the policy version that released it.
 
-**Files and SFTP (never send twice, never miss).**
-- Freeze the window ~20 minutes before the bank's cutoff; late requests roll to the next window with a new expected date.
-- Store the file and its hash **before** sending. On an SFTP timeout, check what the bank received (ack file or directory listing) and resend the **same bytes**, never rebuild with new trace numbers.
-- Alert if there's no ack by cutoff − 5 min. The poller stores every inbound file before parsing and dedupes on hash.
+### 2) How do we match and apply returns exactly once?
+**Bad solution: match by amount and member.** Two $100 transfers from the same member; you reverse the wrong one.
 
-**Ledger.** Double-entry, append-only, idempotent on `(transfer_id, step)`. Pull settles: debit `ach_settlement`, credit `member`. A return is the exact reverse. Daily recon: our settled totals vs the bank's settlement report; breaks go to a queue owned by payment ops.
+**Good solution: match by trace number.** Each return carries the original trace number, so the match is exact. But a re-delivered file would apply returns twice.
 
-## 8. Tradeoffs
-- **Hold until the return window vs release at settlement:** safety vs member experience. Do both, chosen per risk tier by policy.
-- **Batch files vs per-transfer calls:** the rail is batch, so the core is batch; intake and status are real-time.
-- **State column vs event sourcing:** a Transfers table with a state column, plus the ledger as the money's event log. Simpler, and enough at this scale.
+**Great solution: trace number + dedupe at two levels.** Skip files whose hash was already processed, and keep a unique constraint on `(original_trace_number, return_code)`. Unmatched returns go to a suspense account and an ops queue. Store the raw return record.
 
-## 9. Where the interviewer will probe
-- "A return arrives 45 days later and the member has $20." (post it, negative-balance case, recovery, block pulls)
-- "The return file gets processed twice." (file hash dedupe + unique on trace + code)
-- "SFTP upload times out at the cutoff." (stored bytes, check ack, resend the same file, never rebuild)
-- "How does card auth know what's spendable?" (reads `available_balance`, never ledger balance)
-- "How do you test this?" (fake bank that drops scripted return files, golden NACHA files, replay a day of files in staging)
+### 3) What happens when a return arrives after the member spent the money?
+**Bad solution: skip the return or wait for funds.** The ledger no longer matches the bank.
 
-**50-minute plan:** requirements + balance model (10), entities + API (8), HLD + pull/push flows (15), returns + availability deep dive (12), probes (5).
+**Good solution: post it and let the balance go negative.** The ledger is right, but nothing stops the member from doing it again.
+
+**Great solution: post it + negative-balance workflow.** Freeze outgoing money, notify the member, recover from the next deposit, and act on the return code: R02/R03 unlink the external account, R10 (unauthorized) goes to fraud. Feed it back into the availability policy.
+
+### 4) How do we never send a file twice or miss a cutoff?
+**Bad solution: rebuild and resend on any error.** New trace numbers on the same transfers means the bank processes them twice.
+
+**Good solution: store the file before sending, resend the same bytes.** Never rebuild; check what the bank received first.
+
+**Great solution: store-then-send + freeze early + alerts.** Freeze the batch ~20 minutes before cutoff, alert if there's no acknowledgement by 5 minutes before cutoff, and have a runbook for a backup channel. Late transfers roll to the next file with a new expected date.
+
+## What is expected at each level?
+
+### Mid-level
+Transfers table with status, a batch job that writes the file, a job that reads returns and reverses the balance.
+
+### Senior
+Ledger vs available balance, holds for money out, trace-number matching with idempotency, store-then-send files, negative balances handled.
+
+### Staff+
+Risk-based availability as versioned policy with a cap for the 60-day tail, reconciliation against the bank's settlement report, testing with a fake bank that sends scripted return files, and clear ownership of return-rate monitoring and negative-balance recovery.
