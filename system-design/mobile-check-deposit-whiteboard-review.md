@@ -181,6 +181,34 @@ What to say:
 - **Same idempotency key on every retry** (`deposit_id`), so the partner dedupes too.
 - **Keep failed attempts.** Never let a rollback erase them; they are what ops and recon need.
 
+**The two tables behind L1.** Both live in the same Postgres as `check_deposits`. Draw them as one small box labelled "attempts + events" beside Postgres in the 50-minute diagram.
+
+```sql
+-- One row per try at sending a deposit to the partner bank.
+CREATE TABLE clearing_attempts (
+  attempt_id        BIGSERIAL PRIMARY KEY,
+  deposit_id        UUID NOT NULL REFERENCES check_deposits,
+  attempt_no        INT  NOT NULL,
+  status            TEXT NOT NULL,   -- PENDING, SENT, UNKNOWN, FAILED
+  request_payload   JSONB NOT NULL,  -- exactly what we sent
+  response_payload  JSONB,           -- full partner response or error, never summarised
+  partner_item_id   TEXT,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (deposit_id, attempt_no)
+);
+
+-- Raw inbound webhooks, stored before any processing.
+CREATE TABLE partner_events (
+  event_id      TEXT PRIMARY KEY,    -- the partner's id: duplicates hit this key
+  deposit_id    UUID,
+  event_type    TEXT NOT NULL,       -- ACK, SETTLED, RETURNED
+  raw_body      JSONB NOT NULL,
+  received_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  processed_at  TIMESTAMPTZ          -- null until the Deposit Service applies it
+);
+```
+
 **Seam 2: the webhook.** Store the raw event first (`partner_events`, unique on partner `event_id`), return `200`, then process from that table. A crash after storing replays safely; a duplicate delivery hits the unique key.
 
 ### L2. Store everything about the transaction, minimise personal data
@@ -260,7 +288,7 @@ His team-scaling talks point at ownership. Say where the boundaries are:
 | Minutes | Change |
 |---|---|
 | 12–17 (API) | Add one sentence: "Idempotency key is required; same key, same response." |
-| 30–40 (money pass) | Draw the `clearing_attempts` and `partner_events` tables next to Postgres; say "intent before call, unknown is a real state". |
+| 30–40 (money pass) | Draw the `clearing_attempts` and `partner_events` tables ([defined in L1](#l1-the-database-write-and-the-external-call-are-not-atomic-highest-priority)) next to Postgres; say "intent before call, unknown is a real state". |
 | 45–50 (failure walk) | Walk the **partner timeout** case (L1), not just the client retry. |
 | 50–60 (deep dive) | Lead with **L1**, then offer **L4** (testing) or **L2** (audit data). Keep L3 and L5 ready if he asks "how would you build this in Rails?" or "who owns what?". |
 
